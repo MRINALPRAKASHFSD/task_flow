@@ -62,7 +62,6 @@ playwright-report/
 
 # Agent & local design system tooling
 .agents/
-AGENTS.md
 design-system/
 __pycache__/
 *.py[cod]
