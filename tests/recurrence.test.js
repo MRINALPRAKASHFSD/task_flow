@@ -97,7 +97,7 @@ describe('completeRecurringTask Lifecycle', () => {
   };
 
   test('completes current task and spawns next occurrence', () => {
-    const { completedTask, nextTask } = completeRecurringTask(recurringTask);
+    const { completedTask, nextTask } = completeRecurringTask(recurringTask, new Date(2026, 10, 5));
 
     assert.equal(completedTask.status, 'completed');
     assert.equal(completedTask.completed, true);
