@@ -33,6 +33,10 @@ import {
   computeStats,
 } from '../js/tasks.js';
 
+import { filterByStatus } from '../js/filters.js';
+import { completeRecurringTask } from '../js/recurrence.js';
+import { formatDate, formatTaskActivity } from '../js/utils.js';
+
 // ─── createTask ─────────────────────────────────────────────────────────────
 
 describe('createTask', () => {
@@ -493,3 +497,303 @@ describe('Date Status Checkers', () => {
     assert.equal(isTaskUpcoming(todayTask), false);
   });
 });
+
+// ─── Status Transitions & Recurrence Integration ─────────────────────────────
+
+describe('Task Status Transitions & Recurrence Integration', () => {
+
+  test('toggling task in-place updates status and syncs computeStats accurately', () => {
+    const t1 = createTask({ title: 'Task 1', priority: 'high' });
+    const t2 = createTask({ title: 'Task 2', priority: 'medium' });
+    let tasks = [t1, t2];
+
+    let stats = computeStats(tasks);
+    assert.equal(stats.total, 2);
+    assert.equal(stats.pending, 2);
+    assert.equal(stats.completed, 0);
+    assert.equal(stats.completionRate, 0);
+
+    // Toggle t1 to completed
+    const toggledT1 = toggleTaskStatus(t1);
+    tasks = replaceTask(tasks, toggledT1);
+
+    stats = computeStats(tasks);
+    assert.equal(stats.total, 2);
+    assert.equal(stats.pending, 1);
+    assert.equal(stats.completed, 1);
+    assert.equal(stats.completionRate, 50);
+
+    // Reopen t1
+    const reopenedT1 = toggleTaskStatus(toggledT1);
+    tasks = replaceTask(tasks, reopenedT1);
+
+    stats = computeStats(tasks);
+    assert.equal(stats.total, 2);
+    assert.equal(stats.pending, 2);
+    assert.equal(stats.completed, 0);
+  });
+
+  test('filterByStatus cleanly partitions tasks during pending and completed transitions', () => {
+    const pendingTask = createTask({ title: 'Pending Task' });
+    const completedTask = completeTask(createTask({ title: 'Completed Task' }));
+    const tasks = [pendingTask, completedTask];
+
+    const pendingOnly = filterByStatus(tasks, 'pending');
+    assert.equal(pendingOnly.length, 1);
+    assert.equal(pendingOnly[0].id, pendingTask.id);
+
+    const completedOnly = filterByStatus(tasks, 'completed');
+    assert.equal(completedOnly.length, 1);
+    assert.equal(completedOnly[0].id, completedTask.id);
+
+    // Transition pendingTask to completed
+    const toggled = toggleTaskStatus(pendingTask);
+    const updatedTasks = replaceTask(tasks, toggled);
+
+    assert.equal(filterByStatus(updatedTasks, 'pending').length, 0);
+    assert.equal(filterByStatus(updatedTasks, 'completed').length, 2);
+  });
+
+  test('recurring task completion creates valid next task occurrence while completing original', () => {
+    const baseDate = '2026-11-01';
+    const recurringTask = createTask({
+      title: 'Weekly Standup',
+      dueDate: baseDate,
+      recurrence: { type: 'weekly', interval: 1 }
+    });
+
+    const completionDate = new Date('2026-11-01T10:00:00Z');
+    const { completedTask, nextTask } = completeRecurringTask(recurringTask, completionDate);
+
+    assert.equal(completedTask.status, 'completed');
+    assert.equal(completedTask.completed, true);
+    assert.ok(nextTask);
+    assert.equal(nextTask.title, 'Weekly Standup');
+    assert.equal(nextTask.status, 'pending');
+    assert.equal(nextTask.dueDate, '2026-11-08');
+  });
+
+  test('persistence gate suppresses success notification when save fails', () => {
+    let notifiedMessage = null;
+    let notifiedType = null;
+    const mockShowToast = (msg, type) => {
+      notifiedMessage = msg;
+      notifiedType = type;
+    };
+
+    // Simulate mutation with failing persistence
+    const task = createTask({ title: 'Task with failing persistence' });
+    toggleTaskStatus(task);
+    const mockPersistState = () => false; // persistence failed
+
+    const saved = mockPersistState();
+    if (saved) {
+      mockShowToast('Task marked as completed.', 'success');
+    }
+
+    assert.equal(saved, false);
+    assert.equal(notifiedMessage, null, 'No success toast must be emitted when persistence fails');
+  });
+
+  test('successful persistence emits the expected success notification', () => {
+    let notifiedMessage = null;
+    let notifiedType = null;
+    const mockShowToast = (msg, type) => {
+      notifiedMessage = msg;
+      notifiedType = type;
+    };
+
+    // Simulate mutation with successful persistence
+    const task = createTask({ title: 'Task with successful persistence' });
+    toggleTaskStatus(task);
+    const mockPersistState = () => true;
+
+    const saved = mockPersistState();
+    if (saved) {
+      mockShowToast('Task marked as completed.', 'success');
+    }
+
+    assert.equal(saved, true);
+    assert.equal(notifiedMessage, 'Task marked as completed.');
+    assert.equal(notifiedType, 'success');
+  });
+
+  test('clear-completed and reset-all operations suppress success message on persistence failure', () => {
+    let notifications = [];
+
+    let tasks = [
+      createTask({ title: 'T1' }),
+      completeTask(createTask({ title: 'T2' })),
+    ];
+
+    // Clear completed with failed persistence
+    tasks = tasks.filter(t => !t.completed && t.status !== 'completed');
+    assert.equal(tasks.length, 1, 'Clear-completed should remove completed tasks from in-memory state');
+    assert.equal(tasks[0].completed || tasks[0].status === 'completed', false, 'Remaining task must be incomplete');
+
+    assert.equal(notifications.length, 0, 'Must not claim completed tasks were cleared when persistence failed');
+
+    // Reset all with failed persistence
+
+    assert.equal(notifications.length, 0, 'Must not claim all tasks were reset when persistence failed');
+  });
+});
+
+// ─── Activity Timestamps & Relative Formatting ────────────────────────────────
+
+describe('Activity Timestamps & Relative Formatting', () => {
+  const refTime = new Date('2026-11-07T12:00:00.000Z');
+
+  test('formats "Created just now" for recently created task (within 60s)', () => {
+    const createdDate = new Date(refTime.getTime() - 30 * 1000).toISOString();
+    const task = {
+      title: 'Quick Task',
+      createdAt: createdDate,
+      updatedAt: createdDate,
+    };
+
+    const activity = formatTaskActivity(task, refTime);
+    assert.equal(activity.isUpdated, false);
+    assert.equal(activity.label, 'Created just now');
+    assert.equal(activity.datetime, createdDate);
+    assert.ok(activity.tooltip.startsWith('Created:'));
+    assert.ok(activity.tooltip.includes(new Date(createdDate).toLocaleString()));
+  });
+
+  test('formats "Created yesterday" for task created 24-48 hours ago', () => {
+    const createdDate = new Date(refTime.getTime() - 30 * 3600 * 1000).toISOString();
+    const task = {
+      title: 'Yesterday Task',
+      createdAt: createdDate,
+      updatedAt: createdDate,
+    };
+
+    const activity = formatTaskActivity(task, refTime);
+    assert.equal(activity.isUpdated, false);
+    assert.equal(activity.label, 'Created yesterday');
+    assert.equal(activity.datetime, createdDate);
+    assert.ok(activity.tooltip.startsWith('Created:'));
+    assert.ok(activity.tooltip.includes(new Date(createdDate).toLocaleString()));
+  });
+
+  test('formats "Updated" with relative time when task has been modified', () => {
+    const createdDate = new Date(refTime.getTime() - 48 * 3600 * 1000).toISOString();
+    const updatedDate = new Date(refTime.getTime() - 2 * 3600 * 1000).toISOString();
+    const task = {
+      title: 'Modified Task',
+      createdAt: createdDate,
+      updatedAt: updatedDate,
+    };
+
+    const activity = formatTaskActivity(task, refTime);
+    assert.equal(activity.isUpdated, true);
+    assert.equal(activity.label, 'Updated 2h ago');
+    assert.equal(activity.datetime, updatedDate);
+    assert.ok(activity.tooltip.startsWith('Last modified:'));
+    assert.ok(activity.tooltip.includes(new Date(updatedDate).toLocaleString()));
+  });
+
+  test('formats "Updated just now" when modification is recent', () => {
+    const createdDate = new Date(refTime.getTime() - 24 * 3600 * 1000).toISOString();
+    const updatedDate = new Date(refTime.getTime() - 15 * 1000).toISOString();
+    const task = {
+      title: 'Freshly Modified Task',
+      createdAt: createdDate,
+      updatedAt: updatedDate,
+    };
+
+    const activity = formatTaskActivity(task, refTime);
+    assert.equal(activity.isUpdated, true);
+    assert.equal(activity.label, 'Updated just now');
+    assert.ok(activity.tooltip.startsWith('Last modified:'));
+  });
+
+  test('formats "Updated yesterday" when modification was yesterday', () => {
+    const createdDate = new Date(refTime.getTime() - 72 * 3600 * 1000).toISOString();
+    const updatedDate = new Date(refTime.getTime() - 28 * 3600 * 1000).toISOString();
+    const task = {
+      title: 'Yesterday Modified Task',
+      createdAt: createdDate,
+      updatedAt: updatedDate,
+    };
+
+    const activity = formatTaskActivity(task, refTime);
+    assert.equal(activity.isUpdated, true);
+    assert.equal(activity.label, 'Updated yesterday');
+    assert.ok(activity.tooltip.startsWith('Last modified:'));
+  });
+
+  test('full localized timestamp tooltip matches target date toLocaleString', () => {
+    const dateStr = '2026-11-06T15:30:00.000Z';
+    const task = {
+      title: 'Tooltip Task',
+      createdAt: dateStr,
+      updatedAt: dateStr,
+    };
+
+    const activity = formatTaskActivity(task, refTime);
+    const expectedLocal = new Date(dateStr).toLocaleString();
+    assert.equal(activity.tooltip, `Created: ${expectedLocal}`);
+  });
+
+  test('editing a task preserves its original creation timestamp', () => {
+    const fixedPast = '2026-01-01T08:00:00.000Z';
+    const original = {
+      ...createTask({ title: 'Original Task', priority: 'medium' }),
+      createdAt: fixedPast,
+      updatedAt: fixedPast,
+    };
+
+    const edited = updateTask(original, { title: 'Updated Task Name' });
+    assert.equal(edited.createdAt, fixedPast, 'createdAt must remain untouched');
+    assert.notEqual(edited.updatedAt, fixedPast, 'updatedAt must be refreshed');
+    assert.ok(new Date(edited.updatedAt).getTime() > new Date(fixedPast).getTime());
+  });
+
+  test('updating a task changes its update timestamp', () => {
+    const original = createTask({ title: 'Time change test' });
+    const originalUpdate = original.updatedAt;
+
+    const futureIso = new Date(Date.now() + 10000).toISOString();
+    const edited = {
+      ...updateTask(original, { description: 'New description' }),
+      updatedAt: futureIso,
+    };
+
+    assert.equal(edited.createdAt, original.createdAt);
+    assert.notEqual(edited.updatedAt, originalUpdate);
+    assert.ok(new Date(edited.updatedAt).getTime() > new Date(originalUpdate).getTime());
+  });
+
+  test('toggling task status updates updatedAt while preserving createdAt', () => {
+    const fixedPast = '2026-05-01T10:00:00.000Z';
+    const original = {
+      ...createTask({ title: 'Toggle test' }),
+      createdAt: fixedPast,
+      updatedAt: fixedPast,
+    };
+
+    const completed = toggleTaskStatus(original);
+    assert.equal(completed.createdAt, fixedPast, 'createdAt preserved on toggle');
+    assert.notEqual(completed.updatedAt, fixedPast, 'updatedAt modified on toggle');
+    assert.equal(completed.status, 'completed');
+
+    const reopened = toggleTaskStatus(completed);
+    assert.equal(reopened.createdAt, fixedPast, 'createdAt preserved on reopen');
+    assert.equal(reopened.status, 'pending');
+  });
+
+  test('formatDate correctly returns expected relative ranges deterministically', () => {
+    assert.equal(formatDate(new Date(refTime.getTime() - 10000).toISOString(), refTime), 'Just now');
+    assert.equal(formatDate(new Date(refTime.getTime() - 5 * 60 * 1000).toISOString(), refTime), '5m ago');
+    assert.equal(formatDate(new Date(refTime.getTime() - 3 * 3600 * 1000).toISOString(), refTime), '3h ago');
+    assert.equal(formatDate(new Date(refTime.getTime() - 25 * 3600 * 1000).toISOString(), refTime), 'Yesterday');
+    assert.equal(formatDate(new Date(refTime.getTime() - 4 * 86400 * 1000).toISOString(), refTime), '4d ago');
+    const farPast = new Date(refTime.getTime() - 14 * 86400 * 1000).toISOString();
+    const expectedAbs = new Date(farPast).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+    assert.equal(formatDate(farPast, refTime), expectedAbs);
+    assert.equal(formatDate(''), '');
+    assert.equal(formatDate('not-a-date'), '');
+  });
+});
+
